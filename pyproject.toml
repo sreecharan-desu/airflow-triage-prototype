@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest==9.2.0"]
+screenshots = ["playwright==1.65.2"]
 
 [tool.setuptools]
 packages = ["triage_shadow"]
