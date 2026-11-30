@@ -99,7 +99,7 @@ def test_route_target_is_shell_quoted():
 
 def test_missing_token_has_clear_message(monkeypatch):
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    with pytest.raises(github.GitHubError, match="GITHUB_TOKEN is not set"):
+    with pytest.raises(github.TokenError, match="GITHUB_TOKEN is not set"):
         github.GitHub()
 
 

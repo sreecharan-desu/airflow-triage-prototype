@@ -20,6 +20,10 @@ class GitHubError(RuntimeError):
     pass
 
 
+class TokenError(GitHubError):
+    """The token is missing or rejected. Retrying will not help."""
+
+
 class QueryTooHeavy(GitHubError):
     """GitHub timed out. The caller should ask for less."""
 
@@ -27,7 +31,7 @@ class QueryTooHeavy(GitHubError):
 def read_token() -> str:
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     if not token:
-        raise GitHubError(
+        raise TokenError(
             "GITHUB_TOKEN is not set. Create a token with no scopes (read-only public access) "
             "and export it as GITHUB_TOKEN."
         )
@@ -63,7 +67,7 @@ class GitHub:
             self.requests_made += 1
 
             if response.status_code == 401:
-                raise GitHubError("GitHub rejected GITHUB_TOKEN (HTTP 401).")
+                raise TokenError("GitHub rejected GITHUB_TOKEN (HTTP 401).")
             if response.status_code in (403, 429):
                 wait = self._retry_wait(response)
                 log.warning("GitHub rate limit (HTTP %s), waiting %ss", response.status_code, wait)
