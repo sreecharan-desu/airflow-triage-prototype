@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "airflow-triage-shadow"
+version = "0.1.0"
+description = "Shadow mode prototype of the deterministic triage rules in AIP-124"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "apache-airflow==3.4.0",
+    "apache-airflow-providers-standard==1.21.0",
+    "requests==2.34.2",
+]
+
+[project.optional-dependencies]
+test = ["pytest==9.2.0"]
+
+[tool.setuptools]
+packages = ["triage_shadow"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
