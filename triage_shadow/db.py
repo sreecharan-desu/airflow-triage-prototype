@@ -10,7 +10,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS snapshots (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   taken_at TEXT NOT NULL, window_start TEXT NOT NULL, weeks INTEGER NOT NULL,
-  open_prs INTEGER NOT NULL, closed_prs INTEGER NOT NULL
+  open_prs INTEGER NOT NULL, closed_prs INTEGER NOT NULL,
+  window_end TEXT
 );
 CREATE TABLE IF NOT EXISTS pulls (
   number INTEGER PRIMARY KEY, title TEXT, body TEXT, state TEXT, is_draft INTEGER,
@@ -58,10 +59,18 @@ def connect(path=None):
     conn.row_factory = sqlite3.Row
     try:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         with conn:  # commit on success, roll back on error
             yield conn
     finally:
         conn.close()
+
+
+def _migrate(conn) -> None:
+    """Add columns that older workflow databases do not have."""
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(snapshots)")}
+    if "window_end" not in columns:
+        conn.execute("ALTER TABLE snapshots ADD COLUMN window_end TEXT")
 
 
 def _login(actor) -> str | None:
@@ -147,8 +156,12 @@ def replace_snapshot(conn, summary: dict, pulls: dict, checks: dict, commits_of)
             [(sha, r["name"], r["conclusion"], r["completed_at"]) for r in runs],
         )
     cursor = conn.execute(
-        "INSERT INTO snapshots (taken_at, window_start, weeks, open_prs, closed_prs) VALUES (?,?,?,?,?)",
-        tuple(summary[k] for k in ("taken_at", "window_start", "weeks", "open_prs", "closed_prs")),
+        "INSERT INTO snapshots (taken_at, window_start, weeks, open_prs, closed_prs, window_end) "
+        "VALUES (?,?,?,?,?,?)",
+        (
+            *(summary[k] for k in ("taken_at", "window_start", "weeks", "open_prs", "closed_prs")),
+            summary.get("window_end", summary["taken_at"]),
+        ),
     )
     return cursor.lastrowid
 
@@ -157,4 +170,6 @@ def latest_snapshot(conn) -> dict:
     row = conn.execute("SELECT * FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
     if row is None:
         raise RuntimeError("No snapshot in the workflow database. Run the pr_sense Dag first.")
-    return dict(row)
+    snapshot = dict(row)
+    snapshot["window_end"] = snapshot["window_end"] or snapshot["taken_at"]
+    return snapshot

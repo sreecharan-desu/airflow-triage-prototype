@@ -7,7 +7,7 @@ Each value says where it comes from:
 """
 
 import os
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -22,7 +22,14 @@ def cache_dir() -> Path:
     return Path(os.environ.get("TRIAGE_CACHE", REPO_ROOT / "data" / "cache"))
 
 
-def report_path() -> Path:
+def history_db_path(start: date, end: date) -> Path:
+    """A past window gets its own file, so it never replaces the live snapshot."""
+    return db_path().with_name(f"backtest-{start}-{end}.db")
+
+
+def report_path(window: tuple[date, date] | None = None) -> Path:
+    if window:
+        return REPO_ROOT / "reports" / f"shadow-report-{window[0]}-to-{window[1]}.md"
     return Path(os.environ.get("TRIAGE_REPORT", REPO_ROOT / "reports" / "shadow-report.md"))
 
 
@@ -30,11 +37,34 @@ def window_weeks() -> int:
     return int(os.environ.get("TRIAGE_WEEKS", "8"))  # [prototype]
 
 
+def resolve_window(
+    start: str | None = None, end: str | None = None, weeks: int | None = None
+) -> tuple[date, date] | None:
+    """First and last day of a past window, or None for the live window that ends now.
+
+    Arguments win over TRIAGE_WINDOW_START and TRIAGE_WINDOW_END. Without a start
+    date the window is `weeks` long.
+    """
+    start = start or os.environ.get("TRIAGE_WINDOW_START") or None
+    end = end or os.environ.get("TRIAGE_WINDOW_END") or None
+    if not end:
+        if start:
+            raise ValueError("A window start date also needs a window end date.")
+        return None
+    last = date.fromisoformat(end)
+    first = date.fromisoformat(start) if start else last - timedelta(weeks=weeks or window_weeks(), days=-1)
+    if first > last:
+        raise ValueError(f"Window start {first} is after window end {last}.")
+    return first, last
+
+
 # --- Labels [magpie:pr-management-config.md, "Project-specific labels"] ---
 LABEL_QUALITY_CLOSE = "closed because of multiple quality violations"
 LABEL_READY = "ready for maintainer review"
 LABEL_SUSPICIOUS = "suspicious changes detected"
 LABEL_OPEN_PR_LIMIT = "closed because of open PR limit"
+
+AREA_LABEL_PREFIX = "area:"  # [magpie:pr-management-config.md, "Identifiers"]
 
 # --- Open PR limit [magpie:pr-management-config.md, "Open PR limit"] ---
 MAX_OPEN_PRS = 5

@@ -48,6 +48,7 @@ def replay(prs: list[model.PR], start: datetime, end: datetime, people: frozense
     """Run every rule at every sweep. Keeps the first proposal per case."""
     first: dict[tuple, rules.Proposal] = {}
     variants = {grace: {} for grace in config.R3_GRACE_VARIANTS}
+    coverage = Counter()  # how much of the CI history is visible at the sweeps
     eligible = []  # (pr, time) pairs a contributor rule could look at, for base rates
     open_samples = []  # same for R4, which also covers drafts and maintainers
     for at in sweep_times(start, end):
@@ -63,7 +64,15 @@ def replay(prs: list[model.PR], start: datetime, end: datetime, people: frozense
                 open_samples.append((view.number, at))
                 if rules.ineligible(view, ctx) is None:
                     eligible.append((view.number, at))
-    return {"first": first, "variants": variants, "eligible": eligible, "open": open_samples}
+                    coverage["eligible"] += 1
+                    if view.head is None:
+                        coverage["no head commit"] += 1
+                    elif view.head.rollup is None:
+                        coverage["no CI result"] += 1
+    return {
+        "first": first, "variants": variants, "eligible": eligible, "open": open_samples,
+        "coverage": coverage,
+    }
 
 
 def _within(actions, after, horizon, test):
@@ -156,6 +165,8 @@ def miss_reason(rule_id, pr, action, people, prs) -> str:
         if rule_id == "R4":
             return "matched a different PR, or only between two sweeps"
         return "matched only between two sweeps"
+    if view.head is None and result.reason in ("no failed check on head", "no violation"):
+        return "head commit not known at that time"
     return result.reason
 
 
@@ -195,12 +206,18 @@ def final_state(pr: model.PR, people: frozenset) -> str:
     return "closed by other"
 
 
-def run(prs: list[model.PR], start: datetime, end: datetime) -> dict:
+def run(prs: list[model.PR], start: datetime, end: datetime, observed: datetime | None = None) -> dict:
+    """Backtest the window from start to end.
+
+    `observed` is how far the data goes. For a past window it is later than the
+    end, and actions up to a proposal's horizon are used even after the end.
+    """
+    observed = observed or end
     people = model.maintainers(prs)
     actions = {
         pr.number: found
         for pr in prs
-        if (found := [a for a in truth.maintainer_actions(pr, people) if a.at <= end])
+        if (found := [a for a in truth.maintainer_actions(pr, people) if a.at <= observed])
     }
     data = replay(prs, start, end, people)
     by_number = {pr.number: pr for pr in prs}
@@ -210,20 +227,20 @@ def run(prs: list[model.PR], start: datetime, end: datetime) -> dict:
         samples = data["open"] if rule_id == "R4" else data["eligible"]
         results[rule_id] = {
             "horizons": {
-                days: score(rule_id, proposals, actions, end, timedelta(days=days))
+                days: score(rule_id, proposals, actions, observed, timedelta(days=days))
                 for days in config.HORIZONS_DAYS
             },
             "base": {
-                days: base_rate(rule_id, samples, actions, end, timedelta(days=days))
+                days: base_rate(rule_id, samples, actions, observed, timedelta(days=days))
                 for days in config.HORIZONS_DAYS
             },
             "recall": recall(rule_id, data["first"], actions, by_number, start, end, people, prs),
             "actions": [p.action for p in proposals],
-            "violations": _violation_breakdown(proposals, actions, end) if rule_id == "R5" else None,
-            "signals": _signal_breakdown(proposals, actions, end) if rule_id == "R4" else None,
+            "violations": _violation_breakdown(proposals, actions, observed) if rule_id == "R5" else None,
+            "signals": _signal_breakdown(proposals, actions, observed) if rule_id == "R4" else None,
         }
     variants = {
-        grace: score("R3", list(found.values()), actions, end, timedelta(days=config.HORIZONS_DAYS[0]))
+        grace: score("R3", list(found.values()), actions, observed, timedelta(days=config.HORIZONS_DAYS[0]))
         for grace, found in data["variants"].items()
     }
     recall_variants = {
@@ -231,6 +248,9 @@ def run(prs: list[model.PR], start: datetime, end: datetime) -> dict:
         for grace, found in data["variants"].items()
     }
     in_window = [a for items in actions.values() for a in items if start < a.at <= end]
+    window_commits = [c for pr in prs for c in pr.commits if start <= c.committed_at <= end]
+    window_failed = [c for c in window_commits if c.rollup in ("FAILURE", "ERROR")]
+    force_pushes = [e for pr in prs for e in pr.events if e.kind == "HeadRefForcePushedEvent"]
     def states(numbers):
         return Counter(final_state(by_number[n], people) for n in set(numbers))
 
@@ -250,10 +270,16 @@ def run(prs: list[model.PR], start: datetime, end: datetime) -> dict:
         "final_states": final_states,
         "bot_actions": bot_actions,
         "notes_per_month": Counter(
-            f"{n.at:%Y-%m}" for pr in prs for n in pr.all_notes if n.actor in people and n.at <= end
+            f"{n.at:%Y-%m}" for pr in prs for n in pr.all_notes if n.actor in people and n.at <= observed
         ),
         "start": start,
         "end": end,
+        "observed": observed,
+        "coverage": data["coverage"],
+        "force_pushes": len(force_pushes),
+        "lost_force_pushes": sum(1 for e in force_pushes if "beforeCommit" not in e.data),
+        "long_commit_lists": sum(1 for pr in prs if len(pr.commits) >= 40),
+        "long_edit_histories": sum(1 for pr in prs if len(pr.body_versions) >= 15),
         "prs": len(prs),
         "maintainers": len(people),
         "results": results,
@@ -261,10 +287,8 @@ def run(prs: list[model.PR], start: datetime, end: datetime) -> dict:
         "action_kinds": Counter(a.kind for a in in_window),
         "action_actors": Counter(a.actor for a in in_window if a.by_maintainer),
         "note_categories": Counter(c for a in in_window if a.kind == truth.NOTE for c in (a.categories or {"none parsed"})),
-        "missing_failed_checks": sum(
-            1 for pr in prs for c in pr.commits if c.rollup in ("FAILURE", "ERROR") and not c.failed
-        ),
-        "failed_commits": sum(1 for pr in prs for c in pr.commits if c.rollup in ("FAILURE", "ERROR")),
+        "missing_failed_checks": sum(1 for c in window_failed if not c.failed),
+        "failed_commits": len(window_failed),
         "truncated_files": sum(1 for pr in prs if not pr.files_complete),
     }
 

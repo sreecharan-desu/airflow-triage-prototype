@@ -33,7 +33,8 @@ def test_replay_precision_and_recall():
     text = report.markdown(result, {"weeks": 4, "open_prs": 2, "closed_prs": 1})
     assert "| R3 | 2 | 1/2 (50%)" in text
     assert "[#3]" in text
-    assert "| R3 | 2 PRs | no, too few (needs 30) |" in text
+    assert "| R3 | 2 | no, too few (needs 30) |" in text
+    assert "Shadow report: latest window" in text
     assert result["final_states"]["R3"] == {"merged": 1, "still open": 1}
 
 
@@ -59,6 +60,33 @@ def test_r4_pair_agreement():
     r4 = result["results"]["R4"]
     assert r4["horizons"][7].strict_hits == 1
     assert (r4["recall"]["hits"], r4["recall"]["actions"]) == (1, 1)
+
+
+def test_past_window_uses_actions_after_its_end():
+    target = pr(commits=[commit("a", 0, [TESTS])], events=[note(100)])
+    live = backtest.run([target], at(0), at(60))
+    past = backtest.run([target], at(0), at(60), observed=at(24 * 40))
+    assert live["results"]["R3"]["horizons"][7].strict_judged == 0
+    week = past["results"]["R3"]["horizons"][7]
+    assert (week.strict_hits, week.strict_judged) == (1, 1)
+    # Recall only counts what maintainers did inside the window.
+    assert past["results"]["R3"]["recall"]["actions"] == 0
+    text = report.markdown(past, {"open_prs": 1, "closed_prs": 0})
+    assert "Shadow report: past window" in text
+
+
+def test_lost_force_push_commits_are_counted():
+    lost = event("HeadRefForcePushedEvent", 5, "contributor")
+    kept = event("HeadRefForcePushedEvent", 6, "contributor", beforeCommit="a", afterCommit="b")
+    result = backtest.run([pr(events=[lost, kept], commits=[commit("late", 50)])], at(0), at(24))
+    assert (result["force_pushes"], result["lost_force_pushes"]) == (2, 1)
+    assert result["coverage"]["no head commit"] == result["coverage"]["eligible"] > 0
+
+
+def test_miss_on_an_unknown_head_is_named():
+    target = pr(commits=[commit("late", 500, [TESTS], 501)], events=[note(100)])
+    found = backtest.run([target], at(0), at(24 * 10))["results"]["R3"]["recall"]
+    assert found["reasons"] == {"head commit not known at that time": 1}
 
 
 def test_sweeps_cover_both_ends():

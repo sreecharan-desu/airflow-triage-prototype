@@ -51,6 +51,8 @@ def evaluate_snapshot(prs: list[model.PR], at) -> list[rules.Proposal]:
 def run() -> dict:
     with db.connect() as conn:
         snapshot = db.latest_snapshot(conn)
+        if snapshot["window_end"] != snapshot["taken_at"]:
+            raise RuntimeError("This database holds a past window. It is for backtests only, not triage.")
         proposals = evaluate_snapshot(model.load(conn), model.parse_time(snapshot["taken_at"]))
         summary = save_proposals(conn, proposals)
         summary["snapshot_id"] = snapshot["id"]

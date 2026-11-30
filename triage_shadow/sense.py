@@ -5,7 +5,7 @@ This module never classifies a PR and never changes anything on GitHub.
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from triage_shadow import config, db, queries
 from triage_shadow.github import GitHub, Cache, QueryTooHeavy
@@ -24,13 +24,20 @@ def _signature(node: dict) -> str:
     return f"{node['updatedAt']}|{(rollup or {}).get('state')}"
 
 
-def discover(client: GitHub, since: date, until: date) -> tuple[dict[int, str], int, int]:
-    """Return {pr number: cache signature} for open PRs and PRs closed since `since`."""
+def discover(
+    client: GitHub, since: date, until: date, created_until: date | None = None
+) -> tuple[dict[int, str], int, int]:
+    """Return {pr number: cache signature} for open PRs and PRs closed since `since`.
+
+    With `created_until`, PRs opened after that day are left out.
+    """
     found: dict[int, str] = {}
     after = None
     while True:
         page = client.query(queries.OPEN_PRS, {"after": after})["repository"]["pullRequests"]
         for node in page["nodes"]:
+            if created_until and date.fromisoformat(node["createdAt"][:10]) > created_until:
+                continue
             found[node["number"]] = _signature(node)
         if not page["pageInfo"]["hasNextPage"]:
             break
@@ -39,10 +46,11 @@ def discover(client: GitHub, since: date, until: date) -> tuple[dict[int, str], 
 
     # Search returns at most 1000 results, so walk the window in short slices.
     n_closed = 0
+    created = f" created:<={created_until}" if created_until else ""
     start = since
     while start <= until:
         end = min(start + timedelta(days=2), until)
-        q = f"repo:{config.GITHUB_REPO} is:pr is:closed closed:{start}..{end} sort:created-asc"
+        q = f"repo:{config.GITHUB_REPO} is:pr is:closed closed:{start}..{end}{created} sort:created-asc"
         after = None
         while True:
             result = client.query(queries.SEARCH_PRS, {"q": q, "after": after})["search"]
@@ -57,6 +65,7 @@ def discover(client: GitHub, since: date, until: date) -> tuple[dict[int, str], 
                 break
             after = result["pageInfo"]["endCursor"]
         start = end + timedelta(days=1)
+        log.info("listed closed PRs up to %s, %s PRs so far", end, len(found))
     return found, n_open, n_closed
 
 
@@ -170,29 +179,44 @@ def fetch_checks(client: GitHub, cache: Cache, pulls: dict[int, dict]) -> dict[s
     return checks
 
 
-def run(weeks: int | None = None) -> dict:
+def run(weeks: int | None = None, window_start: str | None = None, window_end: str | None = None) -> dict:
+    """Store a snapshot. Without a window end this is the live window ending now."""
     weeks = weeks or config.window_weeks()
+    window = config.resolve_window(window_start, window_end, weeks)
+    taken_at = datetime.now(timezone.utc).replace(microsecond=0)
+    if window:
+        start = datetime.combine(window[0], time.min, timezone.utc)
+        end = datetime.combine(window[1] + timedelta(days=1), time.min, timezone.utc)
+        if end > taken_at:
+            raise ValueError("The window end date must be before today. Leave it empty for the live window.")
+        weeks = round((end - start) / timedelta(weeks=1))
+        database = config.history_db_path(*window)
+    else:
+        start, end = taken_at - timedelta(weeks=weeks), taken_at
+        database = config.db_path()
     client = GitHub()  # fails early if the token is missing
     cache = Cache(config.cache_dir())
-    taken_at = datetime.now(timezone.utc).replace(microsecond=0)
-    window_start = taken_at - timedelta(weeks=weeks)
 
-    wanted, n_open, n_closed = discover(client, window_start.date(), taken_at.date())
-    log.info("discovered %s open and %s closed PRs since %s", n_open, n_closed, window_start.date())
+    wanted, n_open, n_closed = discover(
+        client, start.date(), taken_at.date(), created_until=window[1] if window else None
+    )
+    log.info("discovered %s open and %s closed PRs since %s", n_open, n_closed, start.date())
     pulls, fetched = fetch_pulls(client, cache, wanted)
     checks = fetch_checks(client, cache, pulls)
 
     summary = {
         "taken_at": taken_at.isoformat(),
-        "window_start": window_start.isoformat(),
+        "window_start": start.isoformat(),
+        "window_end": end.isoformat(),
         "weeks": weeks,
         "open_prs": n_open,
         "closed_prs": n_closed,
     }
-    with db.connect() as conn:
+    with db.connect(database) as conn:
         summary["snapshot_id"] = db.replace_snapshot(conn, summary, pulls, checks, commits_of)
     summary.update(
-        prs_fetched=fetched, github_requests=client.requests_made, rate_limit_points=client.points_used
+        database=database.name, prs_fetched=fetched,
+        github_requests=client.requests_made, rate_limit_points=client.points_used,
     )
     log.info("snapshot stored: %s", summary)
     return summary

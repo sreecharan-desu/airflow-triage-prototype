@@ -9,7 +9,7 @@ OPEN_PRS = (
   repository(owner: "apache", name: "airflow") {
     pullRequests(states: OPEN, first: 50, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
-      nodes { number updatedAt %s }
+      nodes { number createdAt updatedAt %s }
     }
   }
 }"""
