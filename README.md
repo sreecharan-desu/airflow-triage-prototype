@@ -18,7 +18,7 @@ prototype tries to put numbers on that.
 |---|---|
 | `pr_sense`: discovery, never classifies or mutates | `dags/pr_sense.py`, GraphQL queries only, emits the snapshot Asset |
 | `pr_triage`: Asset batch, applies rules, never waits for humans | `dags/pr_triage.py`, writes typed proposal rows, emits the proposals Asset |
-| HITL inbox | `dags/triage_inbox.py`, one `HITLOperator` per pending proposal |
+| HITL inbox | `dags/triage_inbox.py`, one `HITLOperator` per pending proposal, native Airflow UI only |
 | `pr_review` | Not built |
 | Separate workflow database | SQLite at `TRIAGE_DB`, not Airflow Variables or XCom |
 | R3 persistent CI failure, feedback or draft only | Comment first, draft if the PR already had a triage note. Never close |
@@ -89,8 +89,10 @@ anything that is not a GraphQL query.
 |---|---|---|
 | `TRIAGE_DB` | `data/workflow.db` | Workflow database |
 | `TRIAGE_CACHE` | `data/cache` | Cached GitHub responses |
-| `TRIAGE_WEEKS` | `8` | Window for closed and merged PRs |
-| `TRIAGE_REPORT` | `reports/shadow-report.md` | Report output |
+| `TRIAGE_WEEKS` | `8` | Length of the window |
+| `TRIAGE_WINDOW_END` | empty | Last day of a past window, see below |
+| `TRIAGE_WINDOW_START` | empty | First day of a past window |
+| `TRIAGE_REPORT` | `reports/shadow-report.md` | Report output for the live window |
 
 ## Running
 
@@ -107,6 +109,25 @@ airflow dags test shadow_report   # write reports/shadow-report.md
 The first fetch takes a while. Later runs only fetch PRs whose `updatedAt` or CI
 state changed.
 
+### Backtest on a past window
+
+Give both Dags the same dates. The end date is included.
+
+```bash
+window='{"window_start": "2026-07-01", "window_end": "2026-08-31"}'
+airflow dags test pr_sense -c "$window"
+airflow dags test shadow_report -c "$window"
+```
+
+The same dates can come from `TRIAGE_WINDOW_START` and `TRIAGE_WINDOW_END`.
+Without a start date the window is `weeks` long. Unset the variables afterwards,
+or the scheduled `pr_sense` keeps fetching the past window.
+
+A past window is written to `data/backtest-<start>-<end>.db` and its report to
+`reports/shadow-report-<start>-to-<end>.md`. It does not touch the live workflow
+database, updates no Asset and is never triaged. It reuses the same cache, so
+PRs already fetched are not fetched again.
+
 With the scheduler and UI:
 
 ```bash
@@ -117,19 +138,39 @@ Unpause the four Dags. `pr_sense` runs every 6 hours, `pr_triage` starts when th
 snapshot Asset updates, and `triage_inbox` starts when new proposals are ready.
 `shadow_report` is manual.
 
+Airflow's log servers listen on all network interfaces in `standalone`, even if
+the API server is bound to localhost. To keep every port local, run the parts
+separately:
+
+```bash
+export AIRFLOW__API__HOST=127.0.0.1
+airflow db migrate
+airflow api-server &
+airflow dag-processor &
+airflow scheduler --skip-serve-logs
+```
+
 ### Answering the inbox
 
-In the UI open **Required Actions**. Each item shows the evidence and the exact
-comment and `gh` command. Choose Approve, Dismiss or Route to maintainer.
+Open **Browse, Required Actions**. Each item is named like
+`R4 PR #123: may duplicate #100` and shows the PR, the evidence, the proposed
+action and the comment a person could paste.
 
-Approve only stores the decision. The rendered command is in the `record` task
-log and in the database:
+| Choice | What is stored and shown |
+|---|---|
+| Approve | The approval. The `gh` command appears in the `record_decision` log |
+| Dismiss | The dismissal. Not asked again for the same commit |
+| Route to area maintainer | The handover. The log shows an add-reviewer command |
+
+`note` and the maintainer login are optional. This Airflow version only supports
+plain option labels in `HITLOperator`, so the choices are explained in the item
+text and the docs.
+
+Nothing is posted. The command is also in the database:
 
 ```bash
 sqlite3 data/workflow.db "select rendered from decisions order by id desc limit 1"
 ```
-
-Copy and run it yourself if you want it posted. This tool will not.
 
 Each run shows 10 proposals (the `limit` param). An item with no answer after 72
 hours fails and the proposal stays pending. Nothing is decided by timeout.
@@ -138,34 +179,86 @@ hours fails and the proposal stays pending. Nothing is decided by timeout.
 answered through the UI or REST API of an `airflow api-server` that uses the same
 `AIRFLOW_HOME`.
 
+## Screenshots
+
+Airflow 3.4.0, its own UI with no plugin or custom styling. Taken on localhost
+against a copy of the workflow database, with
+`AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS=True`, so no password was used.
+The names and titles shown are public data from apache/airflow.
+
+Dag list, filtered by the `aip-124` tag:
+
+![Dag list](docs/screenshots/dag-list.png)
+
+Dag documentation:
+
+![Dag documentation](docs/screenshots/dag-docs.png)
+
+Required Actions list:
+
+![Required Actions](docs/screenshots/required-actions.png)
+
+One proposal waiting for an answer:
+
+![HITL form](docs/screenshots/hitl-form.png)
+
+To take them again, start Airflow as above with the all admins setting, run
+`pr_triage`, then:
+
+```bash
+uv pip install -e ".[screenshots]"
+playwright install chromium
+python scripts/screenshots.py http://127.0.0.1:8080
+```
+
 ## Backtest results
 
-The full report is in [reports/shadow-report.md](reports/shadow-report.md).
-These numbers are from one run on 2026-11-30 with `airflow dags test pr_sense`,
-`pr_triage` and `shadow_report`.
+Two windows, same code, same rules and thresholds:
 
-- Window: 2026-10-05 10:15 to 2026-11-30 10:15 UTC, the full 8 weeks.
-- Data: 3727 PRs, 984 open at snapshot time and 2743 closed or merged in the
-  window.
-- First fetch: 3725 PRs, 697 requests, 1366 of the 5000 hourly rate limit
-  points, about 15 minutes.
-- Second fetch with the cache: 8 PRs fetched again, 84 requests, about 4.5
-  minutes, nearly all of it listing PRs.
-- Proposals on the current snapshot: 138 (R3 76, R4 31, R5 31, X1 0).
+| | Latest window | Past window |
+|---|---|---|
+| Report | [shadow-report.md](reports/shadow-report.md) | [shadow-report-2026-07-01-to-2026-08-31.md](reports/shadow-report-2026-07-01-to-2026-08-31.md) |
+| Window (UTC) | 2026-10-05 10:58 to 2026-11-30 10:58, 8 weeks | 2026-07-01 to 2026-08-31, both days included |
+| Data fetched | 2026-11-30 10:58 | 2026-11-30 10:41 |
+| PRs loaded | 3735: 983 open, 2752 closed or merged in the window | 3225: 100 still open, 3125 closed or merged since 1 July |
+| Maintainer triage notes in the window | 1 | 269 |
+| Proposals can be scored after the window end | no | yes, data runs to November |
 
-7 day horizon:
+The past window was chosen because maintainers left many triage notes then. It
+was picked for having something to compare with, so it is not a random sample.
 
-| Rule | Backtest proposals | Strict precision | Strict base rate | Any triage step | Any-step base rate | Recall |
-|---|---|---|---|---|---|---|
-| R3 | 155 | 0/136 | 0.0% | 0/136 | 0.6% | 0/2 |
-| R4 | 57 | 0/48 | 0.2% | 4/48 (8%) | 0.5% | 1/30 (3%) |
-| R5 | 115 | 0/98 | 0.0% | 1/98 (1%) | 0.6% | 0/1 |
+7 day horizon, latest window:
+
+| Rule | Proposals | Strict precision | Strict base rate | Any triage step | Any step base rate | Recall |
+|---|--:|--:|--:|--:|--:|--:|
+| R3 | 154 | 0/138 | 0.0% | 0/138 | 0.6% | 0/2 |
+| R4 | 58 | 0/49 | 0.2% | 4/49 (8%) | 0.5% | 1/31 (3%) |
+| R5 | 118 | 0/100 | 0.0% | 1/100 (1%) | 0.6% | 0/1 |
 | X1 (not in AIP) | 0 | none judged | 0.0% | none judged | 0.6% | no actions |
 
-14 day horizon: R3 any step 2/119 (2%), R4 any step 4/43 (9%), R5 any step 1/90
-(1%). Strict precision stays at zero for all three.
+7 day horizon, July and August:
+
+| Rule | Proposals | Strict precision | Strict base rate | Any triage step | Any step base rate | Recall |
+|---|--:|--:|--:|--:|--:|--:|
+| R3 | 128 | 28/128 (22%) | 2.9% | 39/128 (30%) | 6.4% | 37/99 (37%) |
+| R4 | 118 | 16/118 (14%) | 0.5% | 49/118 (42%) | 3.0% | 20/70 (29%) |
+| R5 | 159 | 20/159 (13%) | 2.9% | 41/159 (26%) | 6.4% | 37/100 (37%) |
+| X1 (not in AIP) | 12 | 0/12 | 0.0% | 4/12 (33%) | 6.4% | 0/23 |
+
+14 day horizon, strict precision then any triage step:
+
+| Rule | Latest window | July and August |
+|---|---|---|
+| R3 | 0/120, 2/120 (2%) | 37/128 (29%), 50/128 (39%) |
+| R4 | 0/43, 4/44 (9%) | 19/118 (16%), 61/118 (52%) |
+| R5 | 0/92, 1/92 (1%) | 34/159 (21%), 57/159 (36%) |
+| X1 | none judged | 0/12, 4/12 (33%) |
+
+The latest live snapshot has 137 pending proposals (R3 75, R4 31, R5 31, X1 0).
 
 ### How it was measured
+
+Both windows:
 
 - The rules are replayed every 6 hours across the window. A rule only sees data
   dated at or before that moment, with the exceptions listed under Limitations.
@@ -174,44 +267,91 @@ These numbers are from one run on 2026-11-30 with `airflow dags test pr_sense`,
   the matching thing. R3: a triage note about CI, or a draft conversion while CI
   was failing. R4: one PR of the pair was closed with a duplicate or superseded
   comment. R5: the quality violation label, or a triage note about CI, title or
-  description.
+  description. X1: the label, or a note about flagged PRs or author silence.
 - A triage note is a comment, or a block folded into the PR description, that
   carries the marker from the Magpie comment templates.
 - A maintainer is anyone with OWNER, MEMBER or COLLABORATOR on a loaded PR or
-  comment, or who merged a loaded PR. Bots do not count.
-- Proposals too recent to have had the full horizon are left out unless they
-  already matched.
+  comment, or who merged a loaded PR. Bots do not count. The list is built per
+  window.
 - Base rate: the same test on every eligible open PR at every sweep, with no
   rule.
 - Recall: of the PRs with a matching maintainer action in the window, how many
   were proposed at any time before it.
 
+Different between them:
+
+- Latest window: data stops at the window end. A proposal too recent to have had
+  the full horizon is left out unless it already matched.
+- Past window: actions up to the horizon after a proposal count even if they fall
+  after 31 August, so nothing is left out. Recall still only counts actions
+  inside the window.
+
+Commands used:
+
+```bash
+airflow dags test pr_sense
+airflow dags test pr_triage
+airflow dags test shadow_report
+window='{"window_start": "2026-07-01", "window_end": "2026-08-31"}'
+airflow dags test pr_sense -c "$window"
+airflow dags test shadow_report -c "$window"
+```
+
+The past window fetch took about 15 minutes: 2943 PRs fetched, 282 taken from the
+cache, 605 requests and 1135 rate limit points.
+
 ### What the numbers mean
 
-**These numbers cannot support a decision to leave shadow mode.** They also do
-not show that the rules are wrong.
+**Neither window supports posting these proposals without a person.**
 
-- For R3, R5 and X1 there is almost nothing to compare with: 2, 1 and 0
-  maintainer actions in 8 weeks. Among the loaded PRs there are 51 marked
-  maintainer triage notes from July, 8 from August and 1 inside the window, even
-  though earlier months only count PRs that were still open on 5 October. In the
-  window, bots recorded 85 draft conversions and 170 closes, which are not
-  counted as maintainer judgment.
-- R4 is the only rule with enough actions (30, just at my minimum). It caught 1.
-  Of the 29 misses, 13 had no older PR that looked similar to the rule, 12 named
-  a PR that was not open at the same time or not loaded, 3 matched a different PR
-  or only between sweeps, and 1 had a bot author. The current signals are too
-  narrow for how PRs actually get superseded.
-- Descriptive only: 11% of PRs proposed by R3 had merged by the end of the data,
-  against 42% of all eligible PRs, and 10% were closed by a bot against 5%. Older
-  and stuck PRs are more likely to be proposed, so this is not evidence that the
-  rule is right.
+- In July and August, R3, R4 and R5 did much better than picking a PR at random.
+  Still, within 7 days roughly 4 in 5 or more proposals saw no matching
+  maintainer step (78% for R3, 86% for R4, 87% for R5), and the three
+  rules found only 29% to 37% of the matching cases.
+- That agreement leans on one person: 268 of the 269 triage notes came from the
+  same maintainer, in batches, using the Magpie comment format. All were written before
+  16 August. These numbers partly measure how close the rules are to that
+  maintainer's tooling.
+- The latest window cannot judge R3, R5 or X1 (2, 1 and 0 maintainer actions).
+  A zero there is not evidence that a rule is wrong.
+- R4 differs a lot between windows: recall 29% against 3%, any step precision 42%
+  against 8%. Both have enough actions by my minimum, the latest only just (31).
+  I do not know why they differ, so I would not quote either one alone.
+- R4 misses in July and August (50): 30 had no older PR that looked similar to the
+  rule, 15 named a PR that was not open at the same time or not loaded, 5 matched
+  a different PR or only between sweeps.
+- R3 misses (62): for 27 the head commit was not known, 13 PRs were drafts, 10
+  were inside the 48 hour grace, 12 had other reasons. R5 misses (63): 27 unknown
+  head, 17 drafts, 14 with no violation the rule checks, 5 other.
+- R5 is mostly the static check test (152 of 159 proposals). The title and empty
+  description tests made 8 proposals and none matched strictly, so this says
+  little about them.
+- X1 made 12 proposals with no strict match. 22 of its 23 misses were drafts,
+  which the rule skips.
+- R3 grace in July and August (precision, recall): 24 h 15% and 45%, 48 h 22% and
+  37%, 96 h 20% and 26%. I kept 48 hours. Choosing a value from this table would
+  be fitting to the data it is measured on.
 
-My suggestion for the AIP's open question: do not rely on matching past
-behaviour. Let maintainers answer shadow proposals in the inbox and gate each
-rule on those answers, for example at least 30 decisions and an agreed approval
-rate. The `decisions` table already records this. Nobody has agreed to these
+**The replay has a large blind spot.** GitHub no longer returns the replaced
+commit for most force pushes (94% in July and August, 84% in the latest data).
+So the head commit was unknown for 38% and 20% of eligible PR sweeps. R3 and the
+R5 static check test cannot fire there. My first version of this report did not
+say this. Running the replay forward from stored snapshots would avoid it.
+
+My suggestion for the AIP's open question: keep shadow mode, let maintainers
+answer proposals in the inbox, and gate each rule on those answers, for example
+at least 30 decisions and an agreed approval rate. Nobody has agreed to these
 numbers, and no real decisions have been collected yet.
+
+### What changed between the two versions of the report
+
+The rules, thresholds and ground truth classifier are the same as in the first
+version: `rules.py`, `truth.py`, `text.py` and `model.py` are not touched.
+`backtest.py` can now use data from after a window ends, which changes nothing
+for the latest window. Also added: the past window option, a data coverage table,
+a separate miss reason for an unknown head commit, and a tidier layout. The latest window numbers
+moved slightly because the snapshot is newer. The wording of rendered comments
+changed to one sentence per line, which no number depends on.
 
 ## Tests
 
@@ -219,8 +359,8 @@ numbers, and no real decisions have been collected yet.
 pytest
 ```
 
-Rules, the ground truth classifier, the replay, the workflow database, the
-GitHub client guard and the Dag imports are covered with small hand written
+Rules, the ground truth classifier, the replay, past windows, the workflow
+database, the inbox text, the GitHub client guard and the Dags are covered with small hand written
 fixtures. Tests do not need network access or a token.
 
 ## Limitations
@@ -229,15 +369,20 @@ Backtest:
 
 - Changed files are the final list, so R4 can use files added later.
 - A CI re-run replaces the earlier result.
+- Most commits replaced by a force push are gone, see above.
 - GitHub gives no push time for a normal push, so head order uses commit dates,
-  corrected for force pushes.
+  corrected by force push times where GitHub still returns the commit.
 - Only the last 40 commits, 15 description edits and 100 files of a PR are read.
-- 723 of 2358 commits with a failed status had no failed or timed out check. The
-  ones I spot checked only had cancelled runs. They are not treated as failing.
+- Many commits with a failed status have no failed or timed out check (620 of
+  1883 in the latest window, 362 of 1521 in July and August). The 16 I spot
+  checked had cancelled runs and no failure that I saw. They are not treated as failing.
 - Author association and the maintainer list are as of today. Private org
   membership is not visible, so some maintainers may be missed.
 - The duplicate classifier is a keyword match on closing comments. It will be
   wrong sometimes.
+- 62 triage notes in July and August got no category: 43 about unresolved review
+  threads, 18 about inactivity and 1 other. Some inactivity notes are probably
+  missing from the X1 strict matches.
 - Informal feedback such as "please rebase" or "static checks fail" without the
   marker is not counted.
 - PRs closed before the window are not loaded.
@@ -265,7 +410,13 @@ Workflow:
   run for up to 72 hours.
 - The inbox has no committer check. Anyone who can respond in your Airflow can
   decide.
-- Tried only on one machine with SQLite, using `dags test` and `standalone`.
+- "Route to area maintainer" does not pick a person. The item shows the `area:`
+  labels and you type the login.
+- `HITLOperator` in this version takes plain option labels without descriptions.
+- Airflow 3.4.0 keeps a task display name only on map index 0, so the mapped
+  inbox tasks use their task ids.
+- Long lines in the comment box, such as documentation links, scroll sideways.
+- Tried only on one machine with SQLite.
 
 ## License
 
