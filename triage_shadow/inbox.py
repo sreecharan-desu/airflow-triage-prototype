@@ -10,7 +10,7 @@ log = logging.getLogger(__name__)
 
 APPROVE = "Approve"
 DISMISS = "Dismiss"
-ROUTE = "Route to maintainer"
+ROUTE = "Route to area maintainer"
 OPTIONS = [APPROVE, DISMISS, ROUTE]
 STATUS = {APPROVE: "approved", DISMISS: "dismissed", ROUTE: "routed"}
 
@@ -32,17 +32,20 @@ def pending_cases(conn, limit: int = config.INBOX_BATCH) -> list[dict]:
     cases = []
     for row in rows[:limit]:
         p = _row_to_proposal(row)
-        preview = render.render(p, p["author"])
-        # PR titles are untrusted, keep them from being read as Markdown.
-        title = p["title"].replace("`", "'")
-        body = (
-            f"**{rules.RULE_NAMES[p['rule_id']]}**\n\n"
-            f"PR: https://github.com/{config.GITHUB_REPO}/pull/{p['pr']}\n\n"
-            f"Title: `{title}`\n\nAuthor: `{p['author']}`  Head: `{p['head_sha'][:10]}`\n\n"
-            f"Evidence:\n\n```json\n{json.dumps(p['evidence'], indent=2)}\n```\n\n{preview}"
-        )
+        areas = [
+            r["name"] for r in conn.execute(
+                "SELECT name FROM labels WHERE pr = ? AND name LIKE ? ORDER BY name",
+                (p["pr"], config.AREA_LABEL_PREFIX + "%"),
+            )
+        ]
+        target = conn.execute("SELECT title FROM pulls WHERE number = ?", (p["target_pr"],)).fetchone()
         cases.append(
-            {"proposal_id": p["id"], "subject": f"{p['rule_id']} PR #{p['pr']}: {p['action']}", "body": body}
+            {
+                "proposal_id": p["id"],
+                "label": f"{p['rule_id']} PR #{p['pr']}",
+                "subject": render.subject(p),
+                "body": render.case_body(p, areas, target["title"] if target else None),
+            }
         )
     return cases
 

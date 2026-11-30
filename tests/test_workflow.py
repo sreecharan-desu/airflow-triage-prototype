@@ -1,9 +1,12 @@
 """Workflow database, rendering, decisions and the GitHub client guard."""
 
+import sqlite3
+from datetime import date
+
 import pytest
 
 from factories import at, commit, pr
-from triage_shadow import db, github, inbox, queries, render, sense, triage
+from triage_shadow import config, db, github, inbox, queries, render, report, sense, triage
 
 
 def node(number=1, **overrides):
@@ -45,11 +48,18 @@ def test_snapshot_to_proposals_to_decision(workflow):
     assert triage.run()["new"] == 0  # reruns add nothing
     cases = inbox.load_cases()
     assert [c["subject"].split()[0] for c in cases] == ["R5", "R3"]
-    assert "gh pr comment 1 --repo apache/airflow" in cases[0]["body"]
+    assert cases[0]["subject"] == "R5 PR #1: generic title, empty description, failing static checks"
+    assert cases[0]["label"] == "R5 PR #1"
+    body = cases[0]["body"]
+    assert "[#1](https://github.com/apache/airflow/pull/1) Fix bug" in body
+    assert "```markdown\n@contributor" in body
+    assert "Nothing is posted automatically" in body
+    assert "Fix bug" in body and "Area labels: `area:core`" in body
+    assert cases[1]["subject"] == "R3 PR #1: CI failing, no response for 8 days"
 
     approved = inbox.record_response(cases[0]["proposal_id"], {"chosen_options": ["Approve"], "responded_by_user": {"name": "me"}})
     assert approved["status"] == "approved" and "Nothing has been posted" in approved["rendered"]
-    dismissed = inbox.record_response(cases[1]["proposal_id"], {"chosen_options": ["Dismiss"], "params_input": {"note": "flaky"}})
+    dismissed = inbox.record_response(cases[1]["proposal_id"], {"chosen_options": ["Dismiss"], "params_input": {"note": "flaky", "route_to": None}})
     assert dismissed == {"proposal_id": cases[1]["proposal_id"], "status": "dismissed", "recorded": True, "rendered": ""}
     again = inbox.record_response(cases[0]["proposal_id"], {"chosen_options": ["Dismiss"]})
     assert again["recorded"] is False
@@ -83,6 +93,73 @@ def test_triage_needs_a_snapshot(tmp_path, monkeypatch):
         triage.run()
 
 
+def test_window_defaults_to_live(monkeypatch):
+    monkeypatch.delenv("TRIAGE_WINDOW_START", raising=False)
+    monkeypatch.delenv("TRIAGE_WINDOW_END", raising=False)
+    assert config.resolve_window() is None
+
+
+def test_window_from_dates_weeks_and_environment(monkeypatch):
+    monkeypatch.delenv("TRIAGE_WINDOW_START", raising=False)
+    monkeypatch.delenv("TRIAGE_WINDOW_END", raising=False)
+    day = date.fromisoformat
+    assert config.resolve_window("2026-07-01", "2026-08-31") == (day("2026-07-01"), day("2026-08-31"))
+    assert config.resolve_window(None, "2026-08-31", 1) == (day("2026-08-25"), day("2026-08-31"))
+    monkeypatch.setenv("TRIAGE_WINDOW_END", "2026-08-31")
+    monkeypatch.setenv("TRIAGE_WINDOW_START", "2026-08-01")
+    assert config.resolve_window() == (day("2026-08-01"), day("2026-08-31"))
+    assert config.resolve_window("2026-07-01", None)[0] == day("2026-07-01")
+
+
+@pytest.mark.parametrize("start, end", [("2026-07-01", None), ("2026-09-01", "2026-08-01"), (None, "soon")])
+def test_bad_window_is_rejected(monkeypatch, start, end):
+    monkeypatch.delenv("TRIAGE_WINDOW_START", raising=False)
+    monkeypatch.delenv("TRIAGE_WINDOW_END", raising=False)
+    with pytest.raises(ValueError):
+        config.resolve_window(start, end)
+
+
+def test_past_window_database_is_separate_and_never_triaged(workflow, monkeypatch):
+    window = (date(2026, 7, 1), date(2026, 8, 31))
+    assert config.history_db_path(*window) != config.db_path()
+    past = {**SUMMARY, "window_end": "2026-09-01T00:00:00+00:00"}
+    with db.connect() as conn:
+        db.replace_snapshot(conn, past, {1: node()}, CHECKS, sense.commits_of)
+    with pytest.raises(RuntimeError, match="past window"):
+        triage.run()
+
+
+def test_report_for_missing_past_window_says_what_to_do(workflow):
+    with pytest.raises(RuntimeError, match="Run pr_sense"):
+        report.run(None, "2026-07-01", "2026-08-31")
+
+
+def test_older_database_gets_the_new_column(tmp_path):
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, taken_at TEXT, "
+                "window_start TEXT, weeks INTEGER, open_prs INTEGER, closed_prs INTEGER)")
+    old.execute("INSERT INTO snapshots VALUES (1, 't', 's', 8, 1, 1)")
+    old.commit()
+    old.close()
+    with db.connect(path) as conn:
+        assert db.latest_snapshot(conn)["window_end"] == "t"
+
+
+def test_discovery_leaves_out_prs_opened_after_the_window():
+    class Client:
+        def query(self, text, variables):
+            if "search" in text:
+                assert "created:<=2026-08-31" in variables["q"]
+                return {"search": {"issueCount": 0, "pageInfo": {"hasNextPage": False}, "nodes": []}}
+            nodes = [{"number": n, "createdAt": d, "updatedAt": d, "commits": {"nodes": []}}
+                     for n, d in ((1, "2026-08-31T23:00:00Z"), (2, "2026-09-01T00:00:00Z"))]
+            return {"repository": {"pullRequests": {"pageInfo": {"hasNextPage": False}, "nodes": nodes}}}
+
+    found, n_open, _ = sense.discover(Client(), date(2026, 8, 30), date(2026, 8, 31), date(2026, 8, 31))
+    assert list(found) == [1] and n_open == 1
+
+
 def test_render_commands():
     proposal = {"id": 1, "pr": 7, "action": "convert_to_draft", "template": "draft",
                 "evidence": {"categories": ["Unit tests"]}}
@@ -91,6 +168,43 @@ def test_render_commands():
     assert "<<'TRIAGE_COMMENT_END'" in out
     assert "- :x: **Unit tests**. See [docs](" in out
     assert "Pull Request quality criteria" in out
+
+
+def test_untrusted_title_cannot_add_markdown():
+    shown = render.escape("Fix [x](http://evil) <img src=y> `code`\n# big")
+    assert "](" not in shown and "<img" not in shown.replace("\\<", "") and "\n" not in shown
+
+
+@pytest.mark.parametrize(
+    "rule, evidence, reason",
+    [
+        ("R3", {"hours_without_response": 30}, "CI failing, no response for 30 hours"),
+        ("R4", {"duplicate_of": 9}, "may duplicate #9"),
+        ("X1", {"open_non_draft_prs": 7}, "unanswered triage note, 7 open PRs"),
+    ],
+)
+def test_subjects(rule, evidence, reason):
+    assert render.subject({"rule_id": rule, "pr": 5, "evidence": evidence}) == f"{rule} PR #5: {reason}"
+
+
+@pytest.mark.parametrize(
+    "rule, action, evidence",
+    [
+        ("R4", "flag_duplicate", {"duplicate_of": 9, "shared_issues": [3], "file_overlap": 0.5,
+                                  "title_overlap": 0.2, "same_author": False, "other_matches": [8]}),
+        ("R5", "route_to_maintainer", {"violations": ["empty description"], "categories": ["PR description"],
+                                       "flagged_prs_by_author": [5, 6]}),
+        ("X1", "route_to_maintainer", {"open_non_draft_prs": 7, "most_opened_within_24h": 2,
+                                       "unanswered_note_at": "2026-10-01T00:00:00+00:00"}),
+    ],
+)
+def test_case_body_for_every_rule(rule, action, evidence):
+    proposal = {"rule_id": rule, "pr": 5, "target_pr": 9, "action": action, "head_sha": "abcdef",
+                "template": "duplicate" if rule == "R4" else None, "evidence": evidence,
+                "title": "A title", "author": "someone"}
+    body = render.case_body(proposal, [], "Other title")
+    assert "#### Evidence" in body and "#### Proposed action" in body and "Area labels: none" in body
+    assert ("No comment is proposed" in body) == (rule != "R4")
 
 
 def test_route_target_is_shell_quoted():
