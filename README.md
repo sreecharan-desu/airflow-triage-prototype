@@ -12,6 +12,29 @@ results in a local SQLite file. It never writes to GitHub.
 The AIP asks what quality gate is needed before leaving shadow mode. This
 prototype tries to put numbers on that.
 
+It is a reference prototype and shadow-backtest evidence, not production code,
+and it is not Airflow's current triage tooling. Airflow's maintainer triage docs
+now point to the `pr-management-triage` local skill in `apache/magpie`.
+
+## At a glance
+
+- **What works:** `pr_sense` (GraphQL snapshot, no classification) →
+  `pr_triage` (deterministic rules R3, R4, R5 plus an extra X1 from the dev@
+  thread) → SQLite proposals → `triage_inbox` (native Airflow `HITLOperator`
+  Required Actions) → `shadow_report` (replay backtest). It never writes to
+  GitHub; approving only records the decision and renders the `gh` command a
+  person can run.
+- **Headline result:** in July–August, strict precision for R3/R4/R5 was
+  22% / 14% / 13% against base rates of 2.9% / 0.5% / 2.9%, with recall
+  37% / 29% / 37%. In the latest window there were only 1–2 maintainer triage
+  notes, too few to judge the rules. **Neither window supports posting without
+  a person.**
+- **Suggested gate (nobody has agreed to this):** stay in shadow mode, collect
+  maintainer answers in the inbox, and gate each rule on those answers, for
+  example at least 30 decisions and an agreed approval rate.
+- **Walkthrough:** [docs/DEMO.md](docs/DEMO.md) has a 3½-minute offline
+  recording script using a synthetic database, with no token or network needed.
+
 ## How it maps to AIP-124
 
 | AIP-124 | Here |
@@ -108,6 +131,27 @@ airflow dags test shadow_report   # write reports/shadow-report.md
 
 The first fetch takes a while. Later runs only fetch PRs whose `updatedAt` or CI
 state changed.
+
+### Demo without a token
+
+`scripts/seed_demo.py` builds a small synthetic workflow database with one
+pending case per rule, so the UI can be shown offline and gives the same result
+every time:
+
+```bash
+source env.sh
+export TRIAGE_DB="$PWD/data/demo.db"
+python scripts/seed_demo.py --db "$TRIAGE_DB" --force
+export AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS=True   # local recording only
+airflow standalone
+```
+
+Then unpause and trigger `triage_inbox` from the UI or with
+`airflow dags unpause triage_inbox && airflow dags trigger triage_inbox`.
+**Browse → Required Actions** shows four cases (`#900001`+,
+`demo-contributor-*`). Those PRs are made up and must not be cited as results;
+the committed shadow reports are the real measurements. See
+[docs/DEMO.md](docs/DEMO.md) for the full recording script and checklist.
 
 ### Backtest on a past window
 
@@ -360,8 +404,9 @@ pytest
 ```
 
 Rules, the ground truth classifier, the replay, past windows, the workflow
-database, the inbox text, the GitHub client guard and the Dags are covered with small hand written
-fixtures. Tests do not need network access or a token.
+database, the inbox text, the offline demo seed, the GitHub client guard and the
+Dags are covered with small hand written fixtures. Tests do not need network
+access or a token.
 
 ## Limitations
 

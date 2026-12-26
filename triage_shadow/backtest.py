@@ -93,7 +93,10 @@ def score(rule_id: str, proposals: list, actions: dict, end: datetime, horizon: 
             # Strict: either PR of the pair is closed as a duplicate and the comment
             # does not point somewhere else.
             pair = {p.pr, p.target_pr}
-            strict = lambda a: truth.matches("R4", a) and (not a.refs or bool(a.refs & (pair - {a.pr})))
+
+            def strict(a, pair=pair):
+                return truth.matches("R4", a) and (not a.refs or bool(a.refs & (pair - {a.pr})))
+
             lenient = lambda a: a.kind in (truth.CLOSE, truth.DUPLICATE)
             mine = mine + list(other)
         else:
