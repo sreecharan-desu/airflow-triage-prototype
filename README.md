@@ -16,6 +16,11 @@ It is a reference prototype and shadow-backtest evidence, not production code,
 and it is not Airflow's current triage tooling. Airflow's maintainer triage docs
 now point to the `pr-management-triage` local skill in `apache/magpie`.
 
+[![Watch the 68 second demo](docs/demo-poster.png)](docs/demo.mp4)
+
+[Watch the 68 second demo](docs/demo.mp4) (captioned, no audio). The PRs in the
+UI walkthrough are made up; the backtest numbers are from the reports.
+
 ## At a glance
 
 - **What works:** `pr_sense` (GraphQL snapshot, no classification) →
