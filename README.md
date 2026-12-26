@@ -406,7 +406,8 @@ pytest
 Rules, the ground truth classifier, the replay, past windows, the workflow
 database, the inbox text, the offline demo seed, the GitHub client guard and the
 Dags are covered with small hand written fixtures. Tests do not need network
-access or a token.
+access or a token. GitHub Actions runs `pytest -q` on pushes to `main` and on
+pull requests.
 
 ## Limitations
 
