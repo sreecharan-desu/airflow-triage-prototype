@@ -1,4 +1,4 @@
-# airflow-triage-shadow
+# airflow-triage-prototype
 
 A shadow mode version of the deterministic PR triage rules from AIP-124, which
 is still a work in progress, written as Airflow 3 Dags.

@@ -3,7 +3,7 @@ requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "airflow-triage-shadow"
+name = "airflow-triage-prototype"
 version = "0.1.0"
 description = "Shadow mode prototype of the deterministic triage rules in AIP-124"
 readme = "README.md"

@@ -42,7 +42,7 @@ class GitHub:
     def __init__(self, session: requests.Session | None = None, sleep=time.sleep):
         self._session = session or requests.Session()
         self._session.headers.update(
-            {"Authorization": f"bearer {read_token()}", "User-Agent": "airflow-triage-shadow"}
+            {"Authorization": f"bearer {read_token()}", "User-Agent": "airflow-triage-prototype"}
         )
         self._sleep = sleep
         self.requests_made = 0
