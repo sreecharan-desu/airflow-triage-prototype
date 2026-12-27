@@ -90,7 +90,7 @@ Python 3.12 or 3.13.
 uv venv --python 3.12 .venv
 source .venv/bin/activate
 uv pip install -e ".[test]" \
-  --constraint https://raw.githubusercontent.com/apache/airflow/constraints-3.4.0/constraints-3.12.txt
+  --constraint https://raw.githubusercontent.com/apache/airflow/constraints-3.4.1/constraints-3.12.txt
 source env.sh            # AIRFLOW_HOME=.airflow, Dags folder, database path
 airflow db migrate
 ```
