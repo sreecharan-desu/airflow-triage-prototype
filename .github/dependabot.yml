@@ -1,0 +1,13 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    # Airflow pins are bumped together with the constraints URL in CI and README.
+    ignore:
+      - dependency-name: "apache-airflow*"

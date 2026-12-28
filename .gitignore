@@ -9,3 +9,12 @@ __pycache__/
 *.db
 *.log
 .env
+
+.env.*
+build/
+dist/
+.venv*/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
